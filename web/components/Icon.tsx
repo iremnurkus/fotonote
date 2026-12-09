@@ -1,8 +1,11 @@
 import type { ReactNode } from "react";
 
-export type IconName = "check" | "close" | "edit" | "folder" | "image" | "plus" | "text" | "trash" | "eye" | "chevron" | "minus" | "logout";
+export type IconName = "check" | "close" | "edit" | "folder" | "image" | "plus" | "text" | "trash" | "eye" | "chevron" | "minus" | "logout" | "moon" | "sun" | "expand";
 
 const paths: Record<IconName, ReactNode> = {
+  expand: <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />,
+  moon: <path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5Z" />,
+  sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></>,
   logout: <><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><path d="m16 17 5-5-5-5" /><path d="M21 12H9" /></>,
   minus: <path d="M5 12h14" />,
   chevron: <path d="m6 9 6 6 6-6" />,
