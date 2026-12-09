@@ -1,12 +1,11 @@
 import Link from "next/link";
+import LogoMark from "./LogoMark";
 
 export default function Logo() {
   return (
     <Link href="/" className="flex items-center gap-3" aria-label="Fotonote ana sayfa">
-      <span className="flex h-10 w-10 items-center justify-center rounded bg-[var(--ink)] text-lg font-bold text-white shadow-[0_3px_0_#000]">
-        F
-      </span>
-      <span className="text-xl font-black tracking-tight">Fotonote</span>
+      <LogoMark className="h-9 w-9" />
+      <span className="text-[1.375rem] font-semibold lowercase tracking-tight">Fotonote</span>
     </Link>
   );
 }

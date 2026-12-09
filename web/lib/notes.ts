@@ -141,3 +141,31 @@ export async function compressImage(file: File, maxSize = 1600): Promise<string>
   bitmap.close();
   return canvas.toDataURL("image/jpeg", 0.82);
 }
+
+// Data URL'i, belirtilen karakter sınırına sığana kadar küçültüp yeniden sıkıştırır.
+export async function fitDataUrl(src: string, maxChars: number): Promise<string> {
+  if (src.length <= maxChars) return src;
+  const image = new Image();
+  image.src = src;
+  await image.decode();
+  let size = Math.max(image.naturalWidth, image.naturalHeight);
+  let quality = 0.8;
+  let result = src;
+  for (let attempt = 0; attempt < 8 && result.length > maxChars; attempt++) {
+    size = Math.round(size * 0.85);
+    quality = Math.max(0.55, quality - 0.05);
+    const scale = Math.min(1, size / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(image.naturalWidth * scale);
+    canvas.height = Math.round(image.naturalHeight * scale);
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+    result = canvas.toDataURL("image/jpeg", quality);
+  }
+  if (result.length > maxChars) {
+    throw new Error("Fotoğraf buluta sığacak kadar küçültülemedi.");
+  }
+  return result;
+}

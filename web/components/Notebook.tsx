@@ -15,6 +15,9 @@ import {
   type Store,
 } from "@/lib/notes";
 import Icon from "./Icon";
+import LogoMark from "./LogoMark";
+import ThemeToggle from "./ThemeToggle";
+import { useDialog } from "./Dialog";
 import PhotoPageView from "./PhotoPageView";
 import TextPageView from "./TextPageView";
 
@@ -28,23 +31,23 @@ export default function Notebook() {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [syncAttempt, setSyncAttempt] = useState(0);
   const [dragging, setDragging] = useState(false);
-  const { user, signOut } = useAuth();
+  const { user, configured, signOut } = useAuth();
   const uid = user?.uid ?? null;
   const router = useRouter();
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const skipNextSave = useRef(true);
+  const uploadedPaths = useRef(new Map<string, string>());
 
   async function signOutAndLeave() {
     await signOut();
     router.replace("/");
   }
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const toggleSection = (key: string) =>
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
+  // "all": tüm sayfalar, "none": albümsüz, diğerleri albüm kimliği.
+  const [filter, setFilter] = useState<string>("all");
+  const [focus, setFocus] = useState(false);
+  // Açık sayfadaki kaydedilmemiş değişiklikler; "Kaydet" ile deftere yazılır.
+  const [draft, setDraft] = useState<Page | null>(null);
+  const dialog = useDialog();
 
   useEffect(() => {
     let active = true;
@@ -97,37 +100,46 @@ export default function Notebook() {
     }
 
     setSaveFailed(!saveUserStoreCache(uid, store));
-    setSyncState("saving");
-    setSyncError("");
     let active = true;
-    saveQueue.current = saveQueue.current
-      .catch(() => undefined)
-      .then(async () => {
-        const result = await saveUserStore(uid, store);
-        if (!active) return;
-        setSaveFailed(!saveUserStoreCache(uid, result.store));
-        setStore((current) => ({
-          ...current,
-          pages: current.pages.map((page) => {
-            const saved = result.store.pages.find(
-              (candidate) => candidate.id === page.id,
-            );
-            return page.kind === "photo" && saved?.kind === "photo"
-              ? { ...page, storagePath: saved.storagePath }
-              : page;
-          }),
-        }));
-        setSyncState(result.cleanupPending ? "cleanup" : "saved");
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
-        setSyncState("error");
-        setSyncError(
-          error instanceof Error ? error.message : "Bulut kaydı başarısız.",
-        );
-      });
+    // Yazarken her tuşta değil, kısa bir duraksamadan sonra buluta yazılır.
+    const timer = window.setTimeout(() => {
+      setSyncState("saving");
+      setSyncError("");
+      saveQueue.current = saveQueue.current
+        .catch(() => undefined)
+        .then(async () => {
+          const toSave: Store = {
+            ...store,
+            pages: store.pages.map((page) =>
+              page.kind === "photo" && !page.storagePath && uploadedPaths.current.has(page.id)
+                ? { ...page, storagePath: uploadedPaths.current.get(page.id) }
+                : page,
+            ),
+          };
+          const result = await saveUserStore(uid, toSave);
+          // Yüklenen fotoğrafların yolu state'e yazılmaz (yazılırsa her kayıt
+          // yeni bir kaydı tetikler ve sonsuz döngü oluşur); bir sonraki kayıtta
+          // yeniden yüklenmemeleri için burada hatırlanır.
+          for (const page of result.store.pages) {
+            if (page.kind === "photo" && page.storagePath) {
+              uploadedPaths.current.set(page.id, page.storagePath);
+            }
+          }
+          if (!active) return;
+          setSaveFailed(!saveUserStoreCache(uid, result.store));
+          setSyncState(result.cleanupPending ? "cleanup" : "saved");
+        })
+        .catch((error: unknown) => {
+          if (!active) return;
+          setSyncState("error");
+          setSyncError(
+            error instanceof Error ? error.message : "Bulut kaydı başarısız.",
+          );
+        });
+    }, 800);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, [store, ready, uid, syncAttempt]);
 
@@ -137,6 +149,36 @@ export default function Notebook() {
     window.addEventListener("online", retrySync);
     return () => window.removeEventListener("online", retrySync);
   }, [uid, ready]);
+
+  const dirty = draft !== null && draft.id === store.activeId;
+
+  function saveDraft() {
+    if (!draft) return;
+    const saved = draft;
+    setStore((s) => ({
+      ...s,
+      pages: s.pages.map((p) => (p.id === saved.id ? saved : p)),
+    }));
+    setDraft(null);
+  }
+
+  // Kaydedilmemiş değişiklik varken sekme kapatılırsa tarayıcı uyarır; Ctrl+S kaydeder.
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault();
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        saveDraft();
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("keydown", onKey);
+    };
+  });
 
   if (!ready) {
     return (
@@ -172,14 +214,39 @@ export default function Notebook() {
     store.workspaces.find((w) => w.id === wsId) ?? store.workspaces[0];
   const pages = store.pages.filter((p) => p.workspaceId === workspace.id);
   const groups = store.groups.filter((g) => g.workspaceId === workspace.id);
-  const current = pages.find((p) => p.id === store.activeId);
+  const saved = pages.find((p) => p.id === store.activeId);
+  const current = saved && dirty && draft?.kind === saved.kind ? draft : saved;
 
-  function open(id: string | null) {
-    setStore((s) => ({ ...s, activeId: id }));
+  // Sayfadan ayrılmadan önce kaydedilmemiş değişiklik varsa sorar.
+  async function confirmLeave(): Promise<boolean> {
+    if (!dirty) return true;
+    const choice = await dialog.choose({
+      title: "Kaydedilmemiş değişiklikler var",
+      message: "Bu sayfada yaptığın değişiklikler henüz kaydedilmedi.",
+      options: [
+        { value: "discard", label: "Kaydetmeden çık", variant: "danger" },
+        { value: "save", label: "Kaydet ve çık", variant: "primary" },
+      ],
+    });
+    if (choice === "save") saveDraft();
+    else if (choice === "discard") setDraft(null);
+    return choice !== null;
   }
 
-  function addGroup() {
-    const name = prompt("Albüm adı")?.trim();
+  async function open(id: string | null) {
+    if (id === store.activeId) return true;
+    if (!(await confirmLeave())) return false;
+    if (id === null) setFocus(false);
+    setStore((s) => ({ ...s, activeId: id }));
+    return true;
+  }
+
+  async function addGroup() {
+    const name = await dialog.ask({
+      title: "Yeni albüm",
+      label: "Albüm adı",
+      confirmLabel: "Oluştur",
+    });
     if (!name) return;
     setStore((s) => ({
       ...s,
@@ -190,8 +257,13 @@ export default function Notebook() {
     }));
   }
 
-  function renameGroup(id: string, currentName: string) {
-    const name = prompt("Albüm adı", currentName)?.trim();
+  async function renameGroup(id: string, currentName: string) {
+    const name = await dialog.ask({
+      title: "Albümü yeniden adlandır",
+      label: "Albüm adı",
+      value: currentName,
+      confirmLabel: "Kaydet",
+    });
     if (!name) return;
     setStore((s) => ({
       ...s,
@@ -200,13 +272,14 @@ export default function Notebook() {
   }
 
   // Albüm silinince sayfalar silinmez, albümsüz kalır.
-  function deleteGroup(id: string, name: string) {
-    if (
-      !confirm(
-        `"${name}" albümü silinsin mi? İçindeki sayfalar albümsüz kalır.`,
-      )
-    )
-      return;
+  async function deleteGroup(id: string, name: string) {
+    const ok = await dialog.confirm({
+      title: `"${name}" albümü silinsin mi?`,
+      message: "İçindeki sayfalar silinmez, albümsüz kalır.",
+      confirmLabel: "Albümü sil",
+      danger: true,
+    });
+    if (!ok) return;
     setStore((s) => ({
       ...s,
       groups: s.groups.filter((g) => g.id !== id),
@@ -217,14 +290,19 @@ export default function Notebook() {
   }
 
   function updatePage(page: Page) {
-    setStore((s) => ({
-      ...s,
-      pages: s.pages.map((p) => (p.id === page.id ? page : p)),
-    }));
+    setDraft(page);
   }
 
-  function deletePage(id: string) {
-    if (!confirm("Bu sayfa ve içindeki notlar silinsin mi?")) return;
+  async function deletePage(id: string) {
+    const ok = await dialog.confirm({
+      title: "Sayfa silinsin mi?",
+      message: "Bu sayfa ve içindeki tüm notlar kalıcı olarak silinir.",
+      confirmLabel: "Sayfayı sil",
+      danger: true,
+    });
+    if (!ok) return;
+    setFocus(false);
+    setDraft(null);
     setStore((s) => ({
       ...s,
       pages: s.pages.filter((p) => p.id !== id),
@@ -240,6 +318,7 @@ export default function Notebook() {
       f.type.startsWith("image/"),
     );
     if (!images.length) return;
+    if (!(await confirmLeave())) return;
     const added: Page[] = [];
     for (const file of images) {
       try {
@@ -263,7 +342,8 @@ export default function Notebook() {
     }));
   }
 
-  function addText() {
+  async function addText() {
+    if (!(await confirmLeave())) return;
     const page: Page = {
       id: crypto.randomUUID(),
       kind: "text",
@@ -291,84 +371,195 @@ export default function Notebook() {
     p.title.trim() ||
     `${p.kind === "photo" ? "Fotoğraf" : "Not"} ${pages.indexOf(p) + 1}`;
   const hasPages = pages.length > 0;
-  const showNav = hasPages && !!current;
 
-  const renderItem = (p: Page) => {
-    const isCurrent = p.id === current?.id;
-    return (
-      <li key={p.id} className="w-36 shrink-0 lg:w-auto">
-        <button
-          type="button"
-          onClick={() => open(p.id)}
-          aria-current={isCurrent ? "page" : undefined}
-          title={label(p)}
-          className={`block w-full overflow-hidden rounded-lg border bg-white text-left transition ${
-            isCurrent
-              ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/25"
-              : "border-[var(--line)] hover:border-[var(--line-strong)] hover:shadow-[var(--shadow-lg)]"
-          }`}
-        >
-          {p.kind === "photo" ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={p.src}
-              alt=""
-              className="aspect-[4/3] w-full border-b border-[var(--line)] object-cover"
-              draggable={false}
-            />
-          ) : (
-            <div className="line-clamp-4 aspect-[4/3] w-full overflow-hidden border-b border-[var(--line)] bg-[var(--subtle)] p-2 text-xs leading-tight text-[var(--muted)]">
-              {p.text || "Boş not"}
-            </div>
-          )}
-          <span
-            className={`block truncate px-2 py-1.5 text-xs font-medium ${
-              isCurrent ? "bg-[var(--accent-soft)] text-[var(--accent)]" : ""
-            }`}
-          >
-            {label(p)}
+  const inGroup = (p: Page, key: string) =>
+    key === "all"
+      ? true
+      : key === "none"
+        ? !groups.some((g) => g.id === p.groupId)
+        : p.groupId === key;
+  const filterKey =
+    filter === "all" || filter === "none" || groups.some((g) => g.id === filter)
+      ? filter
+      : "all";
+  const visible = pages.filter((p) => inGroup(p, filterKey));
+  const currentGroup = groups.find((g) => g.id === current?.groupId);
+  const siblings = current
+    ? pages.filter((p) => inGroup(p, currentGroup ? currentGroup.id : "none"))
+    : [];
+  const albumName = currentGroup?.name ?? "Albümsüz";
+  const filterName =
+    filterKey === "all"
+      ? "Tüm sayfalar"
+      : filterKey === "none"
+        ? "Albümsüz"
+        : (groups.find((g) => g.id === filterKey)?.name ?? "");
+  const looseCount = pages.filter((p) => inGroup(p, "none")).length;
+
+  function closePage() {
+    void open(null);
+  }
+
+  const renderItem = (p: Page) => (
+    <li key={p.id}>
+      <button
+        type="button"
+        onClick={() => void open(p.id)}
+        title={label(p)}
+        className="page-card"
+      >
+        {p.kind === "photo" ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={p.src} alt="" className="page-card-media object-cover" draggable={false} />
+        ) : (
+          <span className="page-card-media page-card-text">{p.text || "Boş not"}</span>
+        )}
+        <span className="page-card-body">
+          <span className="page-card-title">{label(p)}</span>
+          <span className="page-card-meta">
+            {p.kind === "photo"
+              ? `${p.pins.length} not`
+              : "Yazılı not"}
           </span>
-        </button>
-      </li>
-    );
-  };
+        </span>
+      </button>
+    </li>
+  );
 
-  const sections: { id: string | null; name: string; items: Page[] }[] = [
-    ...groups.map((g) => ({
-      id: g.id,
-      name: g.name,
-      items: pages.filter((p) => p.groupId === g.id),
-    })),
-    {
-      id: null,
-      name: "Albümsüz",
-      items: pages.filter((p) => !groups.some((g) => g.id === p.groupId)),
-    },
-  ];
+  const albumLink = (key: string, name: string, count: number, group?: { id: string; name: string }) => (
+    <li key={key} className="side-album">
+      <button
+        type="button"
+        onClick={async () => {
+          if (await open(null)) setFilter(key);
+        }}
+        aria-current={!current && filterKey === key ? "page" : undefined}
+        className="side-link"
+      >
+        <Icon name="folder" />
+        <span className="flex-1 truncate">{name}</span>
+        <span className="side-count">{count}</span>
+      </button>
+      {group && (
+        <span className="side-album-actions">
+          <button
+            type="button"
+            onClick={() => void renameGroup(group.id, group.name)}
+            aria-label={`${group.name} albümünü yeniden adlandır`}
+            title="Yeniden adlandır"
+            className="group-action"
+          >
+            <Icon name="edit" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void deleteGroup(group.id, group.name)}
+            aria-label={`${group.name} albümünü sil`}
+            title="Albümü sil"
+            className="group-action group-action-danger"
+          >
+            <Icon name="trash" />
+          </button>
+        </span>
+      )}
+    </li>
+  );
 
   return (
-    <div className="flex min-h-dvh w-full flex-col gap-5 p-4 lg:h-dvh lg:p-6">
-      {saveFailed && (
-        <div className="box shrink-0 border-red-200 bg-red-50 px-3 py-2 text-sm font-medium text-red-700">
-          Defterin bu cihazdaki yerel kopyası kaydedilemedi. İnternet bağlantısı
-          kesilirse değişiklikler kaybolabilir.
-        </div>
-      )}
-      {uid && syncState !== "idle" && (
-        <div
-          role={syncState === "error" ? "alert" : "status"}
-          className={`box shrink-0 px-3 py-2 text-sm font-medium ${
-            syncState === "error" || syncState === "cleanup"
-              ? "border-red-200 bg-red-50 text-red-700"
-              : "text-[var(--muted)]"
-          }`}
+    <div className="notebook">
+      <aside aria-label="Defter menüsü" className="side">
+        <button
+          type="button"
+          onClick={async () => {
+            if (await open(null)) setFilter("all");
+          }}
+          className="side-brand"
+          aria-label="Tüm sayfalar"
         >
-          {syncState === "saving" && "Bulut deftere kaydediliyor..."}
-          {syncState === "saved" && "Bulut deftere kaydedildi."}
-          {syncState === "cleanup" &&
-            "Notlar kaydedildi; bazı eski fotoğraflar temizlenemedi."}
-          {syncState === "error" && `Bulut kaydı başarısız: ${syncError}`}
-          {(syncState === "error" || syncState === "cleanup") && (
+          <LogoMark className="h-8 w-8" />
+          <span>fotonote</span>
+        </button>
+
+        <div className="flex flex-col gap-2">
+          <label className="btn btn-primary w-full cursor-pointer">
+            <Icon name="image" />
+            Fotoğraf ekle
+            {photoInput}
+          </label>
+          <button type="button" onClick={() => void addText()} className="btn w-full">
+            <Icon name="text" />
+            Yazılı not
+          </button>
+        </div>
+
+        <nav aria-label="Albümler" className="side-nav">
+          <div className="side-heading">
+            <span>Albümler</span>
+            <button
+              type="button"
+              onClick={() => void addGroup()}
+              className="group-action"
+              aria-label="Albüm ekle"
+              title="Albüm ekle"
+            >
+              <Icon name="plus" />
+            </button>
+          </div>
+          <ul className="flex flex-col gap-0.5">
+            {albumLink("all", "Tüm sayfalar", pages.length)}
+            {groups.map((g) =>
+              albumLink(g.id, g.name, pages.filter((p) => p.groupId === g.id).length, g),
+            )}
+            {groups.length > 0 && looseCount > 0 && albumLink("none", "Albümsüz", looseCount)}
+          </ul>
+        </nav>
+
+        <div className="side-foot">
+          {uid && (syncState === "saving" || syncState === "saved") && (
+            <p role="status" className="sync-status">
+              <span className={`sync-dot ${syncState === "saving" ? "sync-dot-busy" : ""}`} aria-hidden="true" />
+              {syncState === "saving" ? "Kaydediliyor…" : "Buluta kaydedildi"}
+            </p>
+          )}
+          <ThemeToggle className="side-link" />
+          {user ? (
+            <>
+              <div className="side-account" title={user.email ?? undefined}>
+                <span className="side-avatar" aria-hidden="true">
+                  {(user.displayName || user.email || "?").trim().charAt(0).toLocaleUpperCase("tr")}
+                </span>
+                <span className="flex min-w-0 flex-col">
+                  <span className="truncate text-sm font-semibold">{user.displayName || "Hesabım"}</span>
+                  <span className="truncate text-xs text-[var(--muted)]">{user.email}</span>
+                </span>
+              </div>
+              <button type="button" onClick={() => void signOutAndLeave()} className="side-link">
+                <Icon name="logout" />
+                <span>Çıkış yap</span>
+              </button>
+            </>
+          ) : (
+            <p className="px-2.5 py-2 text-xs leading-relaxed text-[var(--muted)]">
+              {configured
+                ? "Misafir olarak kullanıyorsun."
+                : "Hesap sistemi kapalı: Firebase ayarları (.env.local) bulunamadı. Defter yalnızca bu tarayıcıda saklanıyor."}
+            </p>
+          )}
+        </div>
+      </aside>
+
+      <main className="workspace">
+        {saveFailed && (
+          <div role="alert" className="notice notice-danger">
+            Defterin bu cihazdaki yerel kopyası kaydedilemedi. İnternet bağlantısı
+            kesilirse değişiklikler kaybolabilir.
+          </div>
+        )}
+        {uid && (syncState === "error" || syncState === "cleanup") && (
+          <div role="alert" className="notice notice-danger">
+            {syncState === "cleanup"
+              ? "Notlar kaydedildi; bazı eski fotoğraflar temizlenemedi."
+              : `Bulut kaydı başarısız: ${syncError}`}
             <button
               type="button"
               onClick={() => setSyncAttempt((attempt) => attempt + 1)}
@@ -376,265 +567,84 @@ export default function Notebook() {
             >
               Tekrar eşitle
             </button>
-          )}
-        </div>
-      )}
+          </div>
+        )}
 
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] gap-4 lg:grid-cols-[3.5rem_minmax(0,1fr)_3.5rem] lg:grid-rows-[minmax(0,1fr)] lg:gap-6">
-        <div className={`relative z-40 lg:order-1 ${showNav ? "h-14" : ""}`}>
-          {showNav && (
-            <nav
-              aria-label="Albüm"
-              tabIndex={0}
-              className="album-dock box absolute left-0 top-0 flex flex-col"
-            >
-              <div className="box-head">
-                <Icon name="folder" className="album-icon h-4 w-4" />
-                <span className="album-label">Albüm · {pages.length}</span>
-              </div>
-              <div className="album-body">
-                <div className="album-scroll p-4">
-                  <ul className="flex gap-4 overflow-x-auto lg:flex-col lg:overflow-x-hidden">
-                    {pages.map(renderItem)}
-                  </ul>
-                </div>
-              </div>
-            </nav>
-          )}
-        </div>
-
-        <div className="relative z-40 lg:order-3 lg:col-start-3">
-          <aside
-            aria-label="Araçlar"
-            className="tool-rail lg:absolute lg:right-0 lg:top-0"
+        {!current ? (
+          <section
+            aria-label={filterName}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragging(false);
+              void addPhotos(e.dataTransfer.files);
+            }}
+            className={`gallery ${dragging ? "gallery-drop" : ""}`}
           >
-            <div className="hidden flex-col items-end gap-2 lg:flex">
-              <button
-                type="button"
-                onClick={() => open(null)}
-                aria-label="Ana sayfa"
-                title="Ana sayfa"
-                className="rail-brand"
-              >
-                F
-              </button>
-              <label
-                className="rail-action rail-action-primary"
-                title="Fotoğraf ekle"
-              >
-                <Icon name="image" />
-                <span className="rail-action-label">Fotoğraf ekle</span>
-                {photoInput}
-              </label>
-              <button
-                type="button"
-                onClick={addText}
-                className="rail-action"
-                title="Yazılı not ekle"
-              >
-                <Icon name="text" />
-                <span className="rail-action-label">Yazılı not ekle</span>
-              </button>
-              {user && (
-                <button
-                  type="button"
-                  onClick={() => void signOutAndLeave()}
-                  className="rail-action"
-                  title="Çıkış yap"
-                >
-                  <Icon name="logout" />
-                  <span className="rail-action-label">Çıkış yap</span>
-                </button>
-              )}
-            </div>
-
-            <div className="box flex flex-col lg:hidden">
-              <div className="flex items-center gap-3 border-b border-[var(--line)] p-2">
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--ink)] text-lg font-bold text-white">
-                  F
-                </span>
-                <div className="leading-tight">
-                  <h1 className="text-xl font-black tracking-tight">
-                    Fotonote
-                  </h1>
-                  <p className="text-xs text-[var(--muted)]">
-                    tam noktasına not düş
-                  </p>
-                </div>
+            <header className="flex flex-wrap items-end justify-between gap-3">
+              <div className="flex flex-col gap-1">
+                <h1 className="text-3xl font-bold">{filterName}</h1>
+                <p className="text-sm text-[var(--muted)]">
+                  {visible.length} sayfa · fotoğrafları buraya sürükleyip bırakabilirsin
+                </p>
               </div>
-              <div className="box-head">
-                <span>Araçlar</span>
+            </header>
+            {visible.length === 0 ? (
+              <div className="gallery-empty">
+                <LogoMark className="h-12 w-12" />
+                <p className="text-[var(--muted)]">
+                  {hasPages
+                    ? "Bu albümde henüz sayfa yok. Bir sayfayı açıp albüm menüsünden buraya taşıyabilirsin."
+                    : "Henüz sayfa yok. Bir fotoğraf ekle ya da yazılı not aç."}
+                </p>
               </div>
-              <div className="flex flex-col gap-2 p-3">
-                <label className="btn btn-primary">
-                  + Fotoğraf
-                  {photoInput}
-                </label>
-                <button type="button" onClick={addText} className="btn">
-                  + Yazılı not
-                </button>
-                {user && (
-                  <button
-                    type="button"
-                    onClick={() => void signOutAndLeave()}
-                    className="btn"
-                  >
-                    Çıkış yap
-                  </button>
-                )}
-              </div>
-            </div>
-          </aside>
-        </div>
-
-        <section className="flex min-h-0 min-w-0 flex-col lg:order-2 lg:col-start-2">
-          {!current ? (
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragging(true);
-              }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragging(false);
-                void addPhotos(e.dataTransfer.files);
-              }}
-              className={`flex min-h-[20rem] flex-1 flex-col gap-8 overflow-y-auto rounded-lg border border-dashed p-6 transition ${
-                dragging
-                  ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                  : "border-[var(--line-strong)]"
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-center gap-4">
-                <label className="btn btn-primary h-12 cursor-pointer px-5">
-                  <Icon name="image" />
-                  Fotoğraf ekle
-                  {photoInput}
-                </label>
-                <button
-                  type="button"
-                  onClick={addText}
-                  className="btn h-12 px-5"
-                >
-                  <Icon name="text" />
-                  Yazılı not ekle
-                </button>
-              </div>
-
-              <section aria-label="Albüm" className="flex flex-col gap-5">
-                <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-xs font-semibold tracking-wide text-[var(--muted)]">
-                    Albüm · {pages.length}
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={addGroup}
-                    className="btn h-9 px-3"
-                    title="Albüm ekle"
-                  >
-                    <Icon name="plus" />
-                    Albüm
-                  </button>
-                </div>
-                {sections.map((sec) => {
-                  if (
-                    sec.id === null &&
-                    groups.length > 0 &&
-                    sec.items.length === 0
-                  )
-                    return null;
-                  if (sec.id === null && sec.items.length === 0) return null;
-                  const key = sec.id ?? "none";
-                  const isCollapsed = collapsed.has(key);
-                  return (
-                    <section
-                      key={key}
-                      data-collapsed={isCollapsed}
-                      className="group-section flex flex-col"
-                    >
-                      {groups.length > 0 && (
-                        <div className="group-heading">
-                          <button
-                            type="button"
-                            onClick={() => toggleSection(key)}
-                            aria-expanded={!isCollapsed}
-                            title={isCollapsed ? "Aç" : "Kapat"}
-                            className="group-toggle"
-                          >
-                            <Icon
-                              name="chevron"
-                              className="group-chevron h-4 w-4"
-                            />
-                            <span className="truncate">
-                              {sec.name} · {sec.items.length}
-                            </span>
-                          </button>
-                          {sec.id && (
-                            <span className="group-heading-actions">
-                              <button
-                                type="button"
-                                onClick={() => renameGroup(sec.id!, sec.name)}
-                                aria-label="Albümü yeniden adlandır"
-                                title="Albümü yeniden adlandır"
-                                className="group-action"
-                              >
-                                <Icon name="edit" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => deleteGroup(sec.id!, sec.name)}
-                                aria-label="Albümü sil"
-                                title="Albümü sil"
-                                className="group-action group-action-danger"
-                              >
-                                <Icon name="trash" />
-                              </button>
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      <div className="group-body" inert={isCollapsed}>
-                        <ul className="grid grid-cols-2 gap-4 pt-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-                          {sec.items.map(renderItem)}
-                          {sec.items.length === 0 && (
-                            <li className="col-span-full rounded-lg border border-dashed border-[var(--line-strong)] p-3 text-center text-xs text-[var(--muted)]">
-                              Boş albüm. Bir sayfayı açıp alttaki albüm
-                              butonundan buraya taşı.
-                            </li>
-                          )}
-                        </ul>
-                      </div>
-                    </section>
-                  );
-                })}
-              </section>
-            </div>
-          ) : current.kind === "photo" ? (
-            <PhotoPageView
-              key={current.id}
-              page={current}
-              groups={groups}
-              showPreviews={store.showPreviews}
-              onTogglePreviews={() =>
-                setStore((s) => ({ ...s, showPreviews: !s.showPreviews }))
-              }
-              onChange={updatePage}
-              onDelete={() => deletePage(current.id)}
-              onClose={() => open(null)}
-            />
-          ) : (
-            <TextPageView
-              key={current.id}
-              page={current}
-              groups={groups}
-              onChange={updatePage}
-              onDelete={() => deletePage(current.id)}
-              onClose={() => open(null)}
-            />
-          )}
-        </section>
-      </div>
+            ) : (
+              <ul className="gallery-grid">{visible.map(renderItem)}</ul>
+            )}
+          </section>
+        ) : current.kind === "photo" ? (
+          <PhotoPageView
+            key={current.id}
+            page={current}
+            groups={groups}
+            albumName={albumName}
+            siblings={siblings}
+            labelOf={label}
+            onOpen={(id) => void open(id)}
+            dirty={dirty}
+            onSave={saveDraft}
+            focus={focus}
+            onFocusChange={setFocus}
+            showPreviews={store.showPreviews}
+            onTogglePreviews={() =>
+              setStore((s) => ({ ...s, showPreviews: !s.showPreviews }))
+            }
+            onChange={updatePage}
+            onDelete={() => void deletePage(current.id)}
+            onClose={closePage}
+          />
+        ) : (
+          <TextPageView
+            key={current.id}
+            page={current}
+            groups={groups}
+            albumName={albumName}
+            siblings={siblings}
+            labelOf={label}
+            onOpen={(id) => void open(id)}
+            dirty={dirty}
+            onSave={saveDraft}
+            onChange={updatePage}
+            onDelete={() => void deletePage(current.id)}
+            onClose={closePage}
+          />
+        )}
+      </main>
+      {dialog.element}
     </div>
   );
 }
